@@ -485,6 +485,66 @@ async function callAiProvider(
   );
 }
 
+let cachedGeminiModels: string[] | null = null;
+
+async function resolveGeminiModels(apiKey: string): Promise<string[]> {
+  if (cachedGeminiModels && cachedGeminiModels.length > 0) {
+    return cachedGeminiModels;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 6_000);
+  try {
+    let res: Response;
+    if (env.aiRelayUrl) {
+      res = await fetch(env.aiRelayUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({ provider: "gemini-models", apiKey }),
+      });
+    } else {
+      res = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+        method: "GET",
+        headers: { "x-goog-api-key": apiKey },
+        signal: controller.signal,
+      });
+    }
+    if (res.ok) {
+      const data = (await res.json()) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      const flashModels = (data.models ?? [])
+        .filter(
+          (m) =>
+            m.name &&
+            m.supportedGenerationMethods?.includes("generateContent") &&
+            /gemini/i.test(m.name) &&
+            /flash/i.test(m.name) &&
+            !/2\.5|2\.0|1\.5|image|tts|audio|live|robotics|computer-use/i.test(m.name)
+        )
+        .map((m) => m.name!.replace(/^models\//, ""))
+        .sort((a, b) => {
+          const aLite = /lite/i.test(a) ? 0 : 1;
+          const bLite = /lite/i.test(b) ? 0 : 1;
+          if (aLite !== bLite) return aLite - bLite;
+          return b.localeCompare(a);
+        })
+        .slice(0, 3);
+      if (flashModels.length > 0) {
+        cachedGeminiModels = flashModels;
+        return flashModels;
+      }
+    }
+  } catch {
+    // Fall back to static list below
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  return ["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-flash-latest"];
+}
+
 async function callGemini(
   systemInstruction: string,
   userPrompt: string,
@@ -497,13 +557,7 @@ async function callGemini(
     );
   }
 
-  const baseCandidates = [
-    "gemini-2.5-flash-lite",
-    env.geminiModel,
-    "gemini-2.5-flash",
-  ].filter(Boolean);
-
-  const queue = [...new Set(baseCandidates)].slice(0, 2);
+  const queue = await resolveGeminiModels(env.geminiApiKey);
   let lastError: AppError | null = null;
 
   for (const model of queue) {
@@ -526,20 +580,12 @@ async function callGemini(
         if (response.status === 404 || response.status === 503 || response.status === 429) {
           lastError = new AppError(
             response.status === 429 ? 429 : 503,
-            response.status === 429
-              ? "Trợ lý AI đang đạt giới hạn lượt gọi miễn phí, vui lòng thử lại sau 30 giây."
-              : "Dịch vụ AI tạm thời quá tải, vui lòng thử lại sau ít giây."
+            `Gemini ${model} HTTP ${response.status}: ${errBody.slice(0, 140)}`
           );
           continue;
         }
         if (response.status === 400 || response.status === 401 || response.status === 403) {
-          if (/location is not supported/i.test(errBody)) {
-            throw new AppError(
-              502,
-              "Google Gemini chưa hỗ trợ vùng máy chủ Azure East Asia (Hồng Kông). Vui lòng cấu hình GROQ_API_KEY miễn phí để dùng trợ lý AI."
-            );
-          }
-          throw new AppError(502, "Khóa GEMINI_API_KEY không hợp lệ hoặc chưa có quyền truy cập.");
+          throw new AppError(502, `Gemini ${model} HTTP ${response.status}: ${errBody.slice(0, 160)}`);
         }
         throw new AppError(502, "Không thể kết nối tới dịch vụ AI vào lúc này.");
       }

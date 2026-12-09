@@ -6,8 +6,22 @@ export default async function handler(req, res) {
   try {
     const { provider, apiKey, model, systemInstruction, userPrompt, jsonMode, temperature } = req.body || {};
 
-    if (!apiKey || !userPrompt) {
-      return res.status(400).json({ error: "Missing apiKey or userPrompt" });
+    if (!apiKey) {
+      return res.status(400).json({ error: "Missing apiKey" });
+    }
+
+    if (provider === "gemini-models") {
+      const upstream = await fetch("https://generativelanguage.googleapis.com/v1beta/models", {
+        method: "GET",
+        headers: { "x-goog-api-key": String(apiKey) },
+      });
+      const text = await upstream.text();
+      res.status(upstream.status).setHeader("Content-Type", "application/json");
+      return res.send(text);
+    }
+
+    if (!userPrompt) {
+      return res.status(400).json({ error: "Missing userPrompt" });
     }
 
     if (provider === "groq") {
@@ -39,7 +53,6 @@ export default async function handler(req, res) {
         temperature: typeof temperature === "number" ? temperature : 0.3,
         maxOutputTokens: 500,
         ...(jsonMode ? { responseMimeType: "application/json" } : {}),
-        ...(safeModel.includes("2.5") ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
       };
       const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(safeModel)}:generateContent`;
       const upstream = await fetch(endpoint, {
